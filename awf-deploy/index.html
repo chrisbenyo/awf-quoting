@@ -794,7 +794,15 @@ async function sbFetch(path, options={}) {
     ...options.headers
   };
   if (_authToken) headers['Authorization'] = 'Bearer ' + _authToken;
+  // A write without a login token runs as anonymous: PATCH/DELETE "succeed" on zero rows and
+  // INSERT is refused, so work silently vanishes (Dec 2026). Refuse it and say so instead.
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && !_authToken && path.startsWith('/rest/')) {
+    __signedOut();
+    throw new Error('Signed out — sign in again to save');
+  }
   const res = await fetch(SUPABASE_URL + path, { ...options, headers });
+  if (res.status === 401 && path.startsWith('/rest/')) __signedOut();
   if (!res.ok) {
     const err = await res.json().catch(() => ({message: res.statusText}));
     throw new Error(err.message || err.error_description || res.statusText);
@@ -1029,20 +1037,67 @@ const sbAuth = {
   }
 };
 
-async function sbRefreshToken() {
+// Supabase rotates the refresh token on every refresh, so with two tabs open the second tab's
+// token is already spent. Adopt whatever newer tokens another tab saved before giving up.
+function _adoptStoredTokens(minLifeMs) {
   try {
-    const data = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
+    const st = JSON.parse(localStorage.getItem('awf_token') || 'null');
+    if (st && st.access && st.access !== _authToken && st.expiry - Date.now() > minLifeMs) {
+      _authToken = st.access; _refreshToken = st.refresh; _tokenExpiry = st.expiry;
+      return true;
+    }
+  } catch(e) {}
+  return false;
+}
+window.addEventListener('storage', e => { if (e.key === 'awf_token' && e.newValue) _adoptStoredTokens(0); });
+async function sbRefreshToken() {
+  if (_adoptStoredTokens(300000)) return true;
+  let data;
+  try {
+    data = await fetch(SUPABASE_URL + '/auth/v1/token?grant_type=refresh_token', {
       method: 'POST',
       headers: {'apikey': SUPABASE_ANON, 'Content-Type': 'application/json'},
       body: JSON.stringify({refresh_token: _refreshToken})
     }).then(r => r.json());
-    if (data.access_token) {
-      saveTokens(data.access_token, data.refresh_token, data.expires_in);
-      return true;
-    }
-  } catch(e) {}
-  clearTokens();
+  } catch(e) {
+    // Network blip: keep the current token while it's still valid and try again next call
+    return !!(_authToken && _tokenExpiry > Date.now());
+  }
+  if (data && data.access_token) {
+    saveTokens(data.access_token, data.refresh_token, data.expires_in);
+    return true;
+  }
+  if (_adoptStoredTokens(0)) return true;
+  // Truly signed out. Forget it in this tab only (another tab may still hold good tokens)
+  // and tell the person, rather than carrying on as anonymous.
+  _authToken = null; _refreshToken = null; _tokenExpiry = null;
+  __signedOut();
   return false;
+}
+
+// Signed out mid-work: a red banner with a password box. Signing in here keeps everything
+// on screen, then saves the open quote.
+function __signedOut() {
+  if (!currentUser || document.getElementById('signedout-banner')) return;
+  const b = document.createElement('div');
+  b.id = 'signedout-banner';
+  b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:var(--red,#8a1a1a);color:#fff;font-family:var(--sans,sans-serif);font-size:14px;padding:10px 16px;display:flex;align-items:center;justify-content:center;gap:12px;flex-wrap:wrap;box-shadow:0 2px 10px rgba(0,0,0,.45);';
+  b.innerHTML = '<span>\u26A0 You\u2019ve been signed out \u2014 changes are <b>not being saved</b>. Sign in to keep your work (it stays on screen).</span>'
+    + '<input type="password" id="signedout-pass" placeholder="Password" style="padding:6px 8px;border-radius:5px;border:none;font-size:13px;">'
+    + '<button id="signedout-btn" style="background:#fff;color:#8a1a1a;border:none;border-radius:6px;padding:6px 14px;font-weight:600;cursor:pointer;">Sign in &amp; save</button>'
+    + '<span id="signedout-err" style="font-size:12px;"></span>';
+  document.body.appendChild(b);
+  const go = async () => {
+    const pass = document.getElementById('signedout-pass').value;
+    if (!pass) return;
+    const {error} = await sbAuth.signInWithPassword({email: currentUser.email, password: pass});
+    if (error) { document.getElementById('signedout-err').textContent = error.message || 'Sign-in failed'; return; }
+    b.remove();
+    if (currentQuoteId) { await saveQuote(); toast('Signed in \u2014 quote saved \u2713', 'ok'); }
+    else toast('Signed in \u2713', 'ok');
+  };
+  document.getElementById('signedout-btn').onclick = go;
+  document.getElementById('signedout-pass').onkeydown = e => { if (e.key === 'Enter') go(); };
 }
 
 // ============================================================
@@ -2506,7 +2561,8 @@ async function saveHeader(){
     toast('Session expired — refreshing…','err');
   }
   const patch=buildHeaderPatch();
-  const{error}=await sbDB.from('quotes').update(patch).eq('id',currentQuoteId);
+  let{data:upd,error}=await sbDB.from('quotes').update(patch).eq('id',currentQuoteId);
+  if(!error&&Array.isArray(upd)&&!upd.length) error={message:'not saved (no row updated)'};
   if(error){
     const el=document.getElementById('save-status');
     if(el) el.textContent='Save error — check connection';
@@ -2569,7 +2625,7 @@ async function _saveItemsNow(){
   if(delErr){if(el) el.textContent='Save error!';return;}
   if(rows.length){
     const{error:insErr}=await sbDB.from('line_items').insert(rows);
-    if(insErr){if(el) el.textContent='Save error! (items)';return;}
+    if(insErr){if(el) el.textContent='Save error! (items)';toast('Items NOT saved: '+(insErr.message||'error'),'err');return;}
   }
   if(el) el.textContent='Saved ✓';
   setTimeout(()=>{const el=document.getElementById('save-status');if(el&&el.textContent==='Saved ✓') el.textContent='';},2000);
