@@ -2686,10 +2686,23 @@ async function adminDecision(newStatus){
   await loadQuotes();
   await openQuote(currentQuoteId);
 }
+// Won quotes are orders: they get cancelled, never deleted (won Q6645 was trashed and sat unfindable, Oct 2026).
+// Reads the DB, not the sidebar copy, so a quote another user just marked won is caught too.
+async function blockedBecauseWon(id){
+  const {data:q,error}=await sbDB.from('quotes').select('number,customer_name,po_number,won,cancelled_at').eq('id',id).single();
+  if(error||!q){toast('Could not check this quote, so it was not deleted. Try again.','err');return true;}
+  if(!q.won) return false;
+  alert(`Quote #${q.number} (${q.customer_name||'no customer'}${q.po_number?', PO '+q.po_number:''}) is a won order and can't be deleted.\n\n`
+    +(q.cancelled_at?'It is already cancelled. You can find it under the Cancelled filter.'
+      :'If the customer cancelled it, use "Cancel Order" instead.\nIf it was marked won by mistake, an admin can undo that with "Change Status".'));
+  return true;
+}
 async function deleteQuote(){
+  const id=currentQuoteId;
+  if(!id||await blockedBecauseWon(id)||currentQuoteId!==id) return;
   if(!confirm('Move this quote to Trash? You can restore it within 30 days.')) return;
   clearTimeout(saveHeaderTimer);clearTimeout(saveItemsTimer);
-  const {error}=await sbDB.from('quotes').update({deleted_at:new Date().toISOString()}).eq('id',currentQuoteId);
+  const {error}=await sbDB.from('quotes').update({deleted_at:new Date().toISOString()}).eq('id',id);
   if(error){toast('Delete error: '+error.message,'err');return;}
   quotes=quotes.filter(q=>q.id!==currentQuoteId);currentQuoteId=null;details=[];quoteLevelItems=[];
   renderSidebar();
@@ -2704,6 +2717,7 @@ async function restoreQuote(id){
   await loadQuotes();
 }
 async function permanentlyDeleteQuote(id){
+  if(await blockedBecauseWon(id)) return;
   if(!confirm('PERMANENTLY delete this quote and its line items? This cannot be undone.')) return;
   // Cascade: line_items first, then the quote (fixes the previous orphan-line_items bug)
   const {error:liErr}=await sbDB.from('line_items').delete().eq('quote_id',id);
