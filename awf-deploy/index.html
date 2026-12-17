@@ -1365,6 +1365,11 @@ function thicknessDropdown(itemId,currentVal){
 // ============================================================
 let currentUser,currentProfile;
 let quotes=[],currentQuoteId=null;
+// The quote whose details/header are actually loaded on screen. openQuote switches
+// currentQuoteId BEFORE the new quote's items arrive; a save that runs in that gap
+// (e.g. one queued behind a slow save) would write the OLD quote's items onto the new
+// one (Q7035 overwritten with Q7038, Dec 2026). Saves only run when the two agree.
+let loadedQuoteId=null;
 let details=[],activeDetailIdx=0,quoteLevelItems=[];
 let filterStatus='all',authMode='signin';
 let saveTimer=null,nextLocalId=1;
@@ -1745,6 +1750,7 @@ async function openQuote(id){
   if(freshQ){const idx=quotes.findIndex(x=>x.id===id);if(idx>=0)quotes[idx]=freshQ;}
   // Load line items and restore details structure
   const{data:items}=await sbDB.from('line_items').select('*').eq('quote_id',id).order('sort_order');
+  if(currentQuoteId!==id) return; // another quote was clicked while this one loaded — let that one win
   // Rebuild details from item_data
   const rawItems=items||[];
   // Reset both before rebuilding — prevents accumulation on re-open
@@ -1785,6 +1791,7 @@ async function openQuote(id){
   if(!details.length) details=[{id:nextLocalId++,name:'',items:[],otherItems:[],miters:0,holes:0,adjustment:0,quantity:1,notes:'',detailOverridePrice:'',material:'A36',labor:{fitHrs:0,weldHrs:0,laborHrs:0,fitRate:null,weldRate:null,laborRate:null}}];
   activeDetailIdx=0;
   renderQuoteEditor(q);
+  if(currentQuoteId===id) loadedQuoteId=id;
   renderSidebar();
 }
 async function newQuote(){
@@ -1800,6 +1807,7 @@ async function newQuote(){
   currentQuoteId=data.id;
   renderSidebar();
   renderQuoteEditor(data);
+  loadedQuoteId=data.id;
 }
 
 // ============================================================
@@ -2551,7 +2559,7 @@ function buildHeaderPatch(){
   return patch;
 }
 async function saveHeader(){
-  if(!currentQuoteId) return;
+  if(!currentQuoteId||loadedQuoteId!==currentQuoteId) return; // screen still shows another quote
   if(__appStale){ __showStaleBanner(); return; }
   // Check session is still valid before saving
   const{data:{session}}=await sbAuth.getSession();
@@ -2591,7 +2599,7 @@ function saveItems(){
   return __itemsSaveRunning;
 }
 async function _saveItemsNow(){
-  if(!currentQuoteId) return;
+  if(!currentQuoteId||loadedQuoteId!==currentQuoteId) return;
   if(__appStale){ __showStaleBanner(); return; }
   const qid=currentQuoteId;
   const el=document.getElementById('save-status');if(el) el.textContent='Saving items…';
@@ -2602,6 +2610,7 @@ async function _saveItemsNow(){
     toast('Session expired — please refresh the page','err');
   }
   if(currentQuoteId!==qid) return; // quote switched while waiting — never write one quote's items onto another
+  if(loadedQuoteId!==qid) return;  // on-screen items belong to a different quote (switch in progress)
   // Build all rows first, THEN delete+insert atomically
   const rows=[];let sort=0;
   details.forEach((d,di)=>{
